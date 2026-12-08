@@ -40,6 +40,36 @@ curl http://localhost:18390/health
 
 同一数据可用幂等 seed 重现。澄清沿用原问句的槽位快照，以子问句记录补充选择。用于演示的班次只发布在 2026-12-04。
 
+## 交班报告与回读
+
+**队列口径修复**：原始问句经 `POST /inquiries/{id}/resolve` 补码头后，会在原澄清节点下追加一条子问句（`previous_id` 指向原节点），原问句的澄清快照保持不变，但它不再属于待澄清队列。`GET /inquiries?state=clarify` 现在只返回“仍是链尾、尚无补问子节点”的 clarify 节点——“四十条处理二十条还显示四十条”的计数失真由此消除；`GET /inquiries/queue-summary` 分别给出 `clarify_pending`（仍待补问）与 `clarify_answered`（已补问、原节点留痕）计数。`GET /inquiries` 支持 `limit`（≤500）与 `offset` 分页并返回 `total`。
+
+**交班回读接口**（viewer 及以上身份可读）：
+
+- `GET /handover/inquiries?state=&limit=&offset=`：每条原始出行问句（`previous_id IS NULL` 的链根）一行现行结果，含现行码头、状态、命中班次与完整补问经过；
+- `GET /handover/inquiries/{id}`：逐条回读，`id` 可以是链根或链上任意补问节点（自动归一到链根），返回现行码头、状态和逐轮补问经过；
+- `GET /handover/summary` 与 `GET /handover/report`：交班汇总计数与完整报告负载。
+
+**不变量**：一次原始出行问句只保留一条现行结果（沿 `previous_id` 线性链取链尾；同一澄清节点至多一条补问子节点，由行锁、应用检查与 `ferry_inquiries_one_child_per_parent` 部分唯一索引共同保证）；补码头经过只追加、全程可查；记录身份是问句 id 与稳定样本编号，两位旅客说同样的话仍算两条；300 条问句的回读构建在演示库上约 10–20 ms，远低于 2 秒上限。晚到的补码头只追加新链节并产生新的报告快照，不改写历史快照。
+
+**300 条 workload 与交接报告**由确定性脚本驱动真实的提交/补码头/回读入口（领域函数与 worker 同一路径），按 `HQ-0001..HQ-0300` 样本编号和 `HQ-xxxx-Rn` 补问编号幂等登记，重跑或续跑不新增样本：
+
+```sh
+cp .env.example .env   # 本地直连时把 DATABASE_URL 指向可达的 PostgreSQL
+python -m scripts.seed_demo
+# 一键全流程：第一波 300 原问句 + 首批 150 条补问（含队列块前 20 条）-> shift-01 快照；
+# 晚到波 20 条补问（HQ-0021..HQ-0040）-> final 报告；随后执行 9 项验收自检
+python -m scripts.handover_pipeline run
+python -m scripts.handover_pipeline verify
+# 跨进程分波续跑等价于：
+python -m scripts.handover_pipeline ingest --wave first
+python -m scripts.handover_pipeline report --label shift-01
+python -m scripts.handover_pipeline ingest --wave late
+python -m scripts.handover_pipeline report --label final
+```
+
+产物位于 `artifacts/handover/`（已在 `.gitignore`）：`handover-report.json`、`.csv`、`.md` 是最新现行交班报告；`snapshots/<report_id>.json|.md` 是内容寻址、只写不改的历史快照，`snapshots/shift-01.json` 与 `snapshots/final.json` 是两班交接快照（同名标签已存在时保留不改写）；`verification.json` 是自检结果。验收测试在 `backend/tests/test_handover.py`，于 `backend/` 下执行 `pytest`（使用 `DATABASE_URL` 指向的库，测试数据以 `【TEST` 前缀隔离）。
+
 ## 结构与部署
 
 | 部分 | 实现 |
@@ -51,7 +81,7 @@ curl http://localhost:18390/health
 
 `docker compose ps` 应显示 gateway、backend、worker、db、redis 健康。调试时可用 `docker compose logs backend worker`。本机开发所需依赖见 `backend/requirements.txt`。Python 3.11.2 环境下，从 `backend/` 运行 `uvicorn main:app --reload`，另行设置可达的 `DATABASE_URL`、`REDIS_URL` 与 `JWT_SECRET`。在 Compose 中，通过 `GATEWAY_PORT`、`BACKEND_PORT`、`DB_PORT` 调整宿主端口，`SEED_DEMO` 控制演示数据自动导入。面向共享环境部署时先修改演示口令、数据库口令和 JWT 密钥。Docker 清理命令为 `docker compose down -v`。
 
-状态约束在 `010_ferry_network.sql`（班次）、`011_dock_alias_review.sql`（别名）、`012_travel_inquiries.sql`（问句）。请求类型见 `domain/alias_routes.py` 与 `domain/travel_contracts.py`，解释出的 `Vehicle` 由 `domain/understanding.py` 传给 `domain/schedule.py`。
+状态约束在 `010_ferry_network.sql`（班次）、`011_dock_alias_review.sql`（别名）、`012_travel_inquiries.sql`（问句）、`013_handover_chain.sql`（线性补问链索引与交班样本/补问台账）。请求类型见 `domain/alias_routes.py` 与 `domain/travel_contracts.py`，解释出的 `Vehicle` 由 `domain/understanding.py` 传给 `domain/schedule.py`；交班回读在 `domain/handover.py` 与 `domain/handover_routes.py`，300 条确定性 workload 在 `domain/handover_batch.py`，报告入口为 `scripts/handover_pipeline.py`。
 
 MIT 许可。详见 [LICENSE](LICENSE)。
 
@@ -73,12 +103,18 @@ MIT 许可。详见 [LICENSE](LICENSE)。
 │   │   ├── text_normalization.py  统一别名和查询文本的字符、大小写与空白
 │   │   ├── understanding.py       从出行描述解析码头、时段及载运要求
 │   │   ├── schedule.py            按解析或澄清后的条件筛选可载班次
+│   │   ├── inquiries.py           原问句、补码头子问句与链路口径队列
+│   │   ├── handover.py            交班回读读模型：一条原问句一条现行结果 + 补问经过
+│   │   ├── handover_routes.py     /handover 回读与报告 API
+│   │   ├── handover_batch.py      300 条确定性样本与两波补码头的幂等驱动
 │   │   ├── tasks.py               为 worker 注册本项目的异步任务
 │   │   └── seed.py                准备业务演示数据
-│   ├── migrations/                按编号执行的 PostgreSQL 迁移，覆盖航线网络、码头别名审核和询问记录
+│   ├── migrations/                按编号执行的 PostgreSQL 迁移，覆盖航线网络、码头别名审核、询问记录与交班台账
 │   │   └── 001_core.sql           创建账号、审计事件和任务队列表
-│   └── scripts/                   演示环境初始化命令
-│       └── seed_demo.py           初始化演示账号并导入业务样例
+│   ├── scripts/                   演示环境初始化命令
+│   │   ├── seed_demo.py           初始化演示账号并导入业务样例
+│   │   └── handover_pipeline.py   300 条交班流水线：摄入、回读报告、快照与验收自检
+│   └── tests/                     队列修复、链历史、300 条性能与幂等的 pytest 验收
 ├── gateway/                       Nginx 网关配置
 │   └── default.conf               转发 HTTP 请求到 API，并限制登录频率
 ├── .env.example                   本地启动所需的环境变量示例

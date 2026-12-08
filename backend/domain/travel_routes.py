@@ -1,24 +1,38 @@
-"""Enqueue spoken travel searches and preserve read-only trip history."""
+"""HTTP entry points for submitting questions, supplementing docks, and reading back."""
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Query
 
 from core.access import allow
 from core.db import transaction
-from domain.inquiries import create, inquiry_detail, resolve
+from domain.inquiries import (
+    create,
+    inquiry_detail,
+    list_inquiries,
+    queue_summary,
+    resolve,
+)
 from domain.travel_contracts import DockChoice, InquiryState, TripQuestion
 
 router = APIRouter(prefix="/inquiries", tags=["Travel inquiries"])
 
 
 @router.get("")
-def list_inquiries(state: InquiryState | None = None, _user=Depends(allow())):
+def list_questions(
+    state: InquiryState | None = None,
+    limit: int = Query(50, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+    _user=Depends(allow()),
+):
     with transaction() as conn:
-        rows = conn.execute(
-            """SELECT id,previous_id,utterance,state,service_day FROM ferry_inquiries
-               WHERE (%s::text IS NULL OR state=%s) ORDER BY id DESC LIMIT 50""",
-            (state.value if state else None, state.value if state else None),
-        ).fetchall()
-    return {"inquiries": rows}
+        rows, total = list_inquiries(conn, state, limit, offset)
+    return {"inquiries": rows, "total": total, "limit": limit, "offset": offset}
+
+
+@router.get("/queue-summary")
+def inquiry_queue_summary(_user=Depends(allow())):
+    """队列计数：补完码头的原问句立即离开 clarify 待澄清队列。"""
+    with transaction() as conn:
+        return queue_summary(conn)
 
 
 @router.get("/{inquiry_id}")

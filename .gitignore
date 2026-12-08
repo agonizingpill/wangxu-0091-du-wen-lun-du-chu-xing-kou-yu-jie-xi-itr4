@@ -33,3 +33,6 @@ target/
 *.o
 *.obj
 .DS_Store
+
+# 本地验收缓存
+.pytest_cache/
